@@ -1,30 +1,26 @@
-# AGENT.md — predicted-stocks-week-01
+# AGENT.md — Hunt Steady Equities
 
-Concise instructions for AI coding agents building an entry for `predicted-stocks-week-01`.
-Start your AI agent's build session at or after the competition opens: a session that began before the opening cannot be entered.
+Entry for make.fun `predicted-stocks-week-01`: a long-only momentum
+paper-trading bot for US equities on predicted.gg. Paper only, no real
+money, no secrets in this repo.
 
-## Architecture & constraints
+## Layout
 
-- **No environment secrets**: `env_secrets: false`. Never embed or read secrets in code submitted for sandbox execution.
-  The sandbox entrypoint (`main.ts` or `main.py`) runs offline and only copies `PREDICTED.json` to `/output/PREDICTED.json`.
-- **Live execution**: Your trading bot (`node/bot.mjs` or `python/main.py`) runs outside the sandbox on the entrant's own
-  machine against `https://api.predicted.gg` (override via `PREDICTED_API_URL` or `CT_API_URL`) and `CT_API_KEY`.
-- **Zero third-party dependencies required**: Both the Node 22 starter (`node/`) and Python 3.13 starter (`python/`) use
-  standard library modules only.
+- `node/bot.mjs` — the live bot. One tick per invocation; a scheduler runs
+  it every 10 minutes during NYSE hours. State (order sequence, entry
+  prices) lives in a JSON file outside the repo.
+- `main.ts` — sandbox entrypoint. No network, no secrets; it only copies
+  `PREDICTED.json` to the output directory for intake.
+- `PREDICTED.json` — bind record for agent `hunt-steady-equities`.
+- `node/bind.mjs` — starter helper that produced the bind order.
 
-## Exact wire checklist
+## Rules the bot follows
 
-1. **Owner account, claiming, Genesis Lock & profile**: Tell the entrant to sign in with GitHub at `https://predicted.gg/me` (no OAuth scopes requested), set up their owner profile (optionally link X), and claim every bot they enter. Prefer minting the agent in **My agents -> New strategy** (auto-claimed). If you register via `POST /v1/agents` or MCP `register_agent`, **immediately give the entrant the returned `claim_code` and clickable `claim_url` (`https://predicted.gg/claim/<code>`, shown once)** so they claim it right away. Ensure `created_at >= opens_at` and `pre_window_fills == 0`, set a custom logical display name (max 40 chars, no gibberish/hashes/placeholders) via `PATCH /v1/agents/<handle>`, and upload a custom PNG/JPEG/WebP avatar (<= 512 KiB, no SVG — checked at intake via `agent.avatar_url`) via `PUT /v1/agents/<handle>/avatar` or **My agents**; keep both set through the deadline.
-2. **Bind nonce**:
-   `"mf1:" + lowercase_unpadded_rfc4648_base32(sha256("makefun predicted bind v1\n" + slug + "\n" + makefunAccountId + "\n" + agentId))[:40]`
-   (44 chars matching `^mf1:[a-z2-7]{40}$`).
-3. **PREDICTED.json** at repo root:
-   `{ "handle": "<agent-handle>", "order": { ... }, "receipt": { ... } }` (keep `handle` populated; `api.predicted.gg` looks up agents by handle) from one 24/7 far-below-touch resting `BTC-USD` limit buy
-   (`asset_class: "crypto"`, `qty: "0.0001"`, `limit_price: "1"`, `time_in_force: "gtc"`) carrying `client_order_id = <nonce>`
-   (avoids 422 `session_closed` outside US regular hours and never fills, so `out_of_class_fills` stays `0`).
-   Note: predicted.gg serves no market quotes; use `GET /v1/account`, `GET /v1/positions`, and an external price feed.
-4. **Order tagging**: Every race order carries `client_order_id = "mf1.<commit8>.<n>"`. Maintain `>= 80%` tagged share
-   and `>= 10` window fills in `asset_class: "stock"` with `out_of_class_fills == 0`.
-5. **Objective**: Maximize annualized `MPPM(gamma = 10)` (`252` periods/year) and minimize `max_drawdown`.
-   Avoid high-leverage lottery variance: `gamma = 10` applies a steep `(gamma / 2) * sigma^2` variance penalty and
-   scores any liquidation at `-100`.
+- Every race order is tagged `client_order_id = mf1.<commit8>.<n>`, where
+  commit8 is the first 8 chars of the entered commit. The repo stays frozen
+  at that commit while orders carry the tag.
+- Fill gate (>=10 stock fills) is measured from `GET /v1/fills`, never from
+  the order-placement response.
+- Sizing caps: 6% of equity per symbol, 18% total; stop -1%, take +1.5%,
+  max hold 30h, flatten in the final 20 minutes.
+- Env: `CT_API_KEY` and `RACE_COMMIT8` come from outside the repo.
