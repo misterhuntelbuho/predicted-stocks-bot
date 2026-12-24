@@ -1,7 +1,7 @@
-// Sandbox entrypoint for predicted-stocks-week-01 (program/v1, Node 22, standard library only).
-// Copies PREDICTED.json from the repository root (/bot) to /output/PREDICTED.json.
-// Live trading runs on your own infrastructure using starter/node/bot.mjs or starter/python/main.py;
-// this sandbox runs with no network and env_secrets: false.
+// Sandbox entrypoint for predicted-stocks-week-01 (program/v1, Node 22).
+// The live bot runs on our own machine (node/bot.mjs); this sandbox has no
+// network and no secrets, so all it does is hand the bind record
+// (PREDICTED.json from the repo root) to the output directory for intake.
 
 import { copyFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -12,6 +12,7 @@ const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 mkdirSync(OUTPUT_DIR, { recursive: true });
 try {
   copyFileSync(join(BOT_DIR, 'PREDICTED.json'), join(OUTPUT_DIR, 'PREDICTED.json'));
+  console.log('PREDICTED.json copied to output');
 } catch (err) {
   console.error(`PREDICTED.json could not be copied from ${BOT_DIR}: ${(err as Error).message}`);
   process.exit(1);
