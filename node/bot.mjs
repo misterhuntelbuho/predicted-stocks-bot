@@ -1,24 +1,28 @@
-// Hunt Steady Equities — live paper bot for predicted-stocks-week-01.
-// Runs on our own machine against https://api.predicted.gg (paper only, no real money).
-// Prices come from Yahoo Finance public 5-minute candles (predicted.gg serves no quotes).
+// Hunt Steady Equities — paper-trading bot for make.fun predicted-stocks-week-01.
+// Runs on our own machine against https://api.predicted.gg. Paper only: the
+// $100k account is simulated, no real money is ever at risk.
 //
-// Strategy, tuned for MPPM(gamma=10) over five NYSE daily splits: the variance
-// penalty is brutal, so size is small, diversification is real, and exits are quick.
-// Long-only momentum on liquid names (SPY, QQQ, AAPL, MSFT, NVDA):
-//   - EMA(12) vs EMA(36) on 5-minute closes plus a session trend filter
-//     (price above the mean of the last 72 closes).
-//   - Enter when fast > slow by >= 0.05% and trend is up; half-size dip-buy when
-//     stretched > 0.8% below trend and turning up, so a down day still trades.
-//   - Exit on signal-down, stop-loss -1.0%, take-profit +1.5%, or max hold 30h.
-//   - Max 6% of equity per symbol, 18% total. One tick per invocation (ONCE
-//     design): a scheduler runs this every 10 minutes during NYSE hours, so a
-//     machine restart costs at most one tick instead of killing a daemon.
-//   - Fill gate is measured from GET /v1/fills (the platform record), never from
-//     the order-placement response, whose filled_qty reads 0 while fills land
-//     asynchronously. A rotation guarantee tops fills up to 12 before the last
-//     session if the strategy itself has not produced them.
+// Design notes (MPPM gamma=10 over five NYSE daily splits):
+// the variance penalty punishes big swings hard, so positions stay small,
+// spread over five liquid names, and exits are quick.
+//   Universe: SPY, QQQ, AAPL, MSFT, NVDA (Yahoo Finance 5m candles for prices,
+//   since predicted.gg serves no quotes).
+//   Signal: EMA(12) vs EMA(36) momentum plus a trend filter (price above the
+//   mean of the last 72 closes). Enter long when fast beats slow by >= 0.05%
+//   with trend up; half-size dip-buy when price is stretched > 0.8% below
+//   trend and turning up, so a down day still produces trades.
+//   Exits: signal-down, stop -1.0%, take +1.5%, max hold 30h, and a flatten
+//   in the last 20 minutes of the final session.
+//   Sizing: max 6% of equity per symbol, 18% across all symbols.
+//   Runtime: one tick per invocation. A scheduler runs this every 10 minutes;
+//   state lives in a JSON file, so a machine restart costs at most one tick
+//   instead of killing a daemon (the lesson from the crypto race).
+//   Fill gate: counted from GET /v1/fills, the platform record — never from
+//   the order-placement response, whose filled_qty reads 0 while fills land
+//   asynchronously. A rotation guarantee tops fills up to 12 in the last two
+//   sessions if the strategy has not produced them on its own.
 // Every race order is tagged client_order_id mf1.<commit8>.<n>.
-// Env: CT_API_KEY, RACE_COMMIT8, optional STATE_FILE.
+// Env: CT_API_KEY, RACE_COMMIT8, optional STATE_FILE, PREDICTED_API_URL.
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 
 const API = (process.env.PREDICTED_API_URL || 'https://api.predicted.gg').replace(/\/+$/, '');
@@ -28,14 +32,16 @@ if (!KEY) throw new Error('CT_API_KEY required');
 if (!/^[0-9a-f]{8}$/.test(COMMIT8)) throw new Error('RACE_COMMIT8 must be 8 hex chars');
 
 const SYMBOLS = ['SPY', 'QQQ', 'AAPL', 'MSFT', 'NVDA'];
-const MAX_FRAC = 0.06;        // per symbol
-const MAX_TOTAL = 0.18;       // all symbols
-const STOP = -0.010;
-const TAKE = 0.015;
+const MAX_FRAC = 0.06;        // per-symbol cap, fraction of equity
+const MAX_TOTAL = 0.18;       // all-symbols cap, fraction of equity
+const STOP = -0.010;          // stop-loss
+const TAKE = 0.015;           // take-profit
 const MAX_HOLD_MS = 30 * 3600e3;
-const RACE_END = Date.parse('2026-12-30T22:13:00Z');
+const RACE_END = Date.parse('2026-12-30T22:13:00Z'); // 31 Des 05:13 WIB
 const STATE_FILE = process.env.STATE_FILE || new URL('./bot-state.json', import.meta.url).pathname;
 
+// Persistent state: order sequence (for the mf1 tag) and per-symbol entry
+// price/time, so exits survive restarts between ticks.
 let state = { seq: 0, entry: {} };
 if (existsSync(STATE_FILE)) {
   try { state = { ...state, ...JSON.parse(readFileSync(STATE_FILE, 'utf8')) }; } catch {}
@@ -53,6 +59,7 @@ async function api(path, init = {}) {
   return JSON.parse(text);
 }
 
+// Yahoo public chart API: 5-minute closes over 5 days plus the last price.
 async function closes(symbol) {
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${symbol}?interval=5m&range=5d`;
   const res = await fetch(url, { headers: { accept: 'application/json', 'user-agent': 'Mozilla/5.0' } });
@@ -71,6 +78,7 @@ function ema(xs, period) {
   return e;
 }
 
+// 1 = momentum long, 2 = dip-buy (half size), -1 = exit signal, 0 = flat/noise.
 function signal(cs, price) {
   if (cs.length < 80) return 0;
   const fast = ema(cs.slice(-60), 12);
@@ -84,9 +92,9 @@ function signal(cs, price) {
   return 0;
 }
 
-// NYSE regular hours in UTC for this race week (EST, UTC-5): 14:30-21:00,
-// early close 18:00 on Dec 24. Orders outside the session are refused, so the
-// tick simply reports and exits; the scheduler may run it any time.
+// NYSE regular hours in UTC for race week (EST, UTC-5): 14:30-21:00, with an
+// early close at 18:00 on Dec 24. Outside the session the tick just reports
+// and exits, so the scheduler can run it around the clock safely.
 function marketOpen(now = new Date()) {
   const day = now.getUTCDay();
   if (day === 0 || day === 6) return false;
@@ -95,6 +103,7 @@ function marketOpen(now = new Date()) {
   return mins >= 14 * 60 + 30 && mins < (early ? 18 * 60 : 21 * 60);
 }
 
+// The gate is judged on the platform's fills record, so count it there.
 async function platformFills() {
   const f = await api('/v1/fills');
   return (f.items ?? []).filter(x => (x.asset_class ?? 'stock') === 'stock').length;
@@ -128,8 +137,8 @@ async function tick() {
   log(`equity=${equity.toFixed(2)} invested=${totalValue.toFixed(2)} fills=${fills} open=${marketOpen()} signals=${SYMBOLS.map(s => s + ':' + quotes[s].sig).join(' ')}`);
   if (!marketOpen()) return fills;
 
-  // Flatten everything in the last 20 minutes of the final session so the
-  // closing split is cash, not overnight gap risk past the deadline.
+  // Flatten everything in the last 20 minutes of the final session: the
+  // closing split should be cash, not overnight gap risk past the deadline.
   const flatten = Date.now() > RACE_END - 20 * 60e3 && Date.now() < RACE_END;
 
   for (const symbol of SYMBOLS) {
@@ -143,7 +152,12 @@ async function tick() {
       const entryPrice = meta?.price ?? Number(pos.avg_entry_price ?? price);
       const pnl = (price - entryPrice) / entryPrice;
       const heldMs = meta?.at ? Date.now() - meta.at : 0;
-      const reason = flatten ? 'final-flatten' : pnl <= STOP ? 'stop' : pnl >= TAKE ? 'take' : sig < 0 ? 'signal-down' : heldMs > MAX_HOLD_MS ? 'max-hold' : null;
+      const reason = flatten ? 'final-flatten'
+        : pnl <= STOP ? 'stop'
+        : pnl >= TAKE ? 'take'
+        : sig < 0 ? 'signal-down'
+        : heldMs > MAX_HOLD_MS ? 'max-hold'
+        : null;
       if (reason) {
         await order({ symbol, side: 'sell', qty: String(pos.qty) });
         delete state.entry[symbol];
@@ -168,11 +182,12 @@ async function tick() {
   return fills;
 }
 
-// Fill guarantee: gate needs >=10 window fills measured on the platform. If we
-// are short entering the last two sessions, rotate a tiny SPY position each
-// tick ($500) — variance cost is negligible versus scoring valid=0.
+// Fill guarantee: the gate needs >=10 window fills on the platform record.
+// If we enter the last two sessions short of 12, rotate a tiny $500 SPY
+// position each tick. The variance cost is negligible next to scoring
+// valid=0 for missing the gate entirely.
 async function fillGuarantee(fills) {
-  const start = Date.parse('2026-12-29T14:30:00Z'); // last two sessions
+  const start = Date.parse('2026-12-29T14:30:00Z'); // Dec 29 session open
   if (fills >= 12 || Date.now() < start || Date.now() > RACE_END - 30 * 60e3 || !marketOpen()) return;
   const posList = await api('/v1/positions');
   const spy = (posList.items ?? []).find(p => p.symbol === 'SPY');
